@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PI — Pixel Agents</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #1a1a2e; color: #fff; font-family: monospace; display: flex; flex-direction: column; align-items: center; height: 100vh; overflow: hidden; }
+  #header { width: 100%; padding: 12px 20px; background: #16213e; border-bottom: 2px solid #0f3460; display: flex; align-items: center; gap: 16px; }
+  #header h1 { font-size: 20px; color: #00d9ff; letter-spacing: 4px; }
+  #header .status { font-size: 12px; color: #888; margin-left: auto; }
+  #canvas { display: block; image-rendering: pixelated; background: #2d2d44; border: 2px solid #0f3460; }
+  #toolbar { width: 100%; padding: 8px 20px; background: #16213e; border-top: 2px solid #0f3460; display: flex; gap: 10px; align-items: center; }
+  #toolbar button { background: #0f3460; color: #00d9ff; border: 1px solid #00d9ff; padding: 6px 14px; cursor: pointer; font-family: monospace; font-size: 13px; }
+  #toolbar button:hover { background: #00d9ff; color: #1a1a2e; }
+  #agents { font-size: 12px; color: #aaa; margin-left: 20px; }
+  #log { position: fixed; bottom: 60px; right: 10px; width: 280px; max-height: 200px; overflow-y: auto; background: #0d0d1a; border: 1px solid #0f3460; padding: 6px; font-size: 11px; color: #555; display: none; }
+  #log.show { display: block; }
+</style>
+</head>
+<body>
+<div id="header">
+  <h1>PI</h1>
+  <span class="status" id="connStatus">⚫ 未连接</span>
+  <span id="agents">0 个智能体</span>
+</div>
+<canvas id="canvas"></canvas>
+<div id="toolbar">
+  <button onclick="addAgent()">+ 智能体</button>
+  <button onclick="clearAgents()">清空</button>
+  <button onclick="toggleLog()">日志</button>
+</div>
+<div id="log"></div>
+
+<script>
+const TILE = 32;
+const W = 20, H = 15;
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+canvas.width = W * TILE;
+canvas.height = H * TILE;
+
+const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws';
+let ws = null;
+let state = { characters: {}, layout: null };
+let chars = [];
+let logs = [];
+
+// 连接 WS
+function connect() {
+  ws = new WebSocket(wsUrl);
+  ws.onopen = () => { document.getElementById('connStatus').textContent = '🟢 已连接'; document.getElementById('connStatus').style.color = '#0f0'; };
+  ws.onclose = () => { document.getElementById('connStatus').textContent = '🔴 断开'; setTimeout(connect, 2000); };
+  ws.onerror = () => ws.close();
+  ws.onmessage = (e) => {
+    const msg = JSON.parse(e.data);
+    if (msg.type === 'existingAgents') { chars = msg.payload; render(); updateCount(); }
+    else if (msg.type === 'agentCreated') { chars.push(msg.payload); render(); updateCount(); logEv('+ ' + msg.payload.name); }
+    else if (msg.type === 'agentClosed') { chars = chars.filter(c => c.id !== msg.payload.agentId); render(); updateCount(); logEv('- ' + msg.payload.agentId); }
+    else if (msg.type === 'agentStatus') {
+      const c = chars.find(x => x.id === msg.payload.agentId);
+      if (c) { c.status = msg.payload.status; c.toolName = msg.payload.toolName; }
+      render();
+    }
+    else if (msg.type === 'layoutLoaded') { state.layout = msg.payload; render(); }
+    else logEv(msg.type);
+  };
+}
+
+// 渲染
+function render() {
+  ctx.fillStyle = '#2d2d44';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // 地板格子
+  if (state.layout && state.layout.floorTiles) {
+    state.layout.floorTiles.forEach(t => {
+      ctx.fillStyle = t.color || '#3a3a4a';
+      ctx.fillRect(t.x * TILE, t.y * TILE, TILE, TILE);
+    });
+  }
+
+  // 角色
+  chars.forEach(c => {
+    const px = c.x * TILE, py = c.y * TILE;
+    // 身体
+    ctx.fillStyle = statusColor(c.status);
+    ctx.fillRect(px + 6, py + 8, 20, 18);
+    // 头
+    ctx.fillStyle = '#ffcc99';
+    ctx.fillRect(px + 10, py + 2, 12, 10);
+    // 状态标签
+    if (c.status !== 'idle') {
+      ctx.fillStyle = '#fff';
+      ctx.font = '8px monospace';
+      ctx.fillText(shortStatus(c.status), px + 2, py - 2);
+    }
+  });
+}
+
+function statusColor(s) {
+  return { typing: '#00d9ff', reading: '#ff9', running: '#0f0', waiting: '#f80', permission: '#f0f', idle: '#555' }[s] || '#555';
+}
+function shortStatus(s) {
+  return { typing: 'TYP', reading: 'RD', running: 'RUN', waiting: 'WT', permission: 'PERM' }[s] || s;
+}
+
+// 模拟添加智能体
+function addAgent() {
+  const id = 'agent_' + Date.now();
+  const names = ['Alice', 'Bob', 'Carol', 'Dave', 'Eve', 'Frank'];
+  const name = names[Math.floor(Math.random() * names.length)];
+  chars.push({ id, name, x: 1 + Math.floor(Math.random() * 18), y: 1 + Math.floor(Math.random() * 13), status: 'idle' });
+  if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'createAgent', payload: { id, name, sessionId: id } }));
+  render(); updateCount(); logEv('+ ' + name);
+}
+
+function clearAgents() { chars = []; if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: 'clearAgents' })); render(); updateCount(); }
+function toggleLog() { document.getElementById('log').classList.toggle('show'); }
+function logEv(msg) { logs.unshift(msg); if (logs.length > 30) logs.pop(); document.getElementById('log').innerHTML = logs.join('<br>'); }
+function updateCount() { document.getElementById('agents').textContent = chars.length + ' 个智能体'; }
+
+// 键盘移动
+document.addEventListener('keydown', (e) => {
+  if (!chars.length) return;
+  const c = chars[0];
+  if (e.key === 'ArrowRight') c.x = Math.min(c.x + 1, W - 1);
+  else if (e.key === 'ArrowLeft') c.x = Math.max(c.x - 1, 0);
+  else if (e.key === 'ArrowDown') c.y = Math.min(c.y + 1, H - 1);
+  else if (e.key === 'ArrowUp') c.y = Math.max(c.y - 1, 0);
+  render();
+});
+
+connect();
+render();
+</script>
+</body>
+</html>
